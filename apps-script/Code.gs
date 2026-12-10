@@ -10,6 +10,7 @@
  * WA_ACCESS_TOKEN, WA_PHONE_NUMBER_ID, WA_TEMPLATE_NAME, WA_TEMPLATE_LANG
  * DRY_RUN = true initially; change to false only after approved template + opt-in.
  */
+// V2.0: payment reminders only; live sending remains explicitly opt-in.
 const CFG = {
   VEHICLES: "Kenderaan",
   PAYMENTS: "Bayaran",
@@ -32,7 +33,7 @@ function setupKhairulAutoPayment() {
 
 function semakAnsuranHarian() {
   const props = PropertiesService.getScriptProperties();
-  const dryRun = String(props.getProperty("DRY_RUN") || "true").toLowerCase() !== "false";
+  const dryRun = String(props.getProperty("DRY_RUN") || "true").toLowerCase() !== "false" || props.getProperty("LIVE_V2_APPROVED") !== "YES";
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const vehicles = readRows_(ss.getSheetByName(CFG.VEHICLES));
   const payments = readRows_(ss.getSheetByName(CFG.PAYMENTS));
@@ -40,7 +41,7 @@ function semakAnsuranHarian() {
   const now = new Date();
   const today = Number(Utilities.formatDate(now, CFG.TIMEZONE, "d"));
   const month = Utilities.formatDate(now, CFG.TIMEZONE, "yyyy-MM");
-  const sentKeys = new Set(readRows_(logSheet).filter(r => r[0] === month && r[3] === "SENT").map(r => String(r[1]).trim().toUpperCase()));
+  const sentKeys = new Set(readRows_(logSheet).filter(r => r[3] === "SENT").map(r => [r[0], String(r[1]).trim().toUpperCase(), String(r[5]).split("|")[0]].join("|")));
 
   vehicles.forEach(v => {
     const plate = String(v[0] || "").trim().toUpperCase();
@@ -49,32 +50,44 @@ function semakAnsuranHarian() {
     const amount = Number(v[4]);
     const dueDay = Number(v[5]);
     const active = String(v[6] || "YA").trim().toUpperCase();
-    if (!plate || active === "TIDAK" || active === "NO" || dueDay !== today) return;
-    if (!phone || !Number.isFinite(amount) || amount <= 0) {
+    if (!plate || active !== "YA" || !Number.isInteger(dueDay) || dueDay < 1 || dueDay > 31) return;
+    const [year, mon] = month.split("-").map(Number);
+    const due = new Date(Date.UTC(year, mon-1, Math.min(dueDay, new Date(Date.UTC(year, mon, 0)).getUTCDate())));
+    const current = new Date(Date.UTC(year, mon-1, today));
+    let days = Math.round((due-current)/86400000);
+    if (days < 0) { due.setUTCMonth(mon, 1); due.setUTCDate(Math.min(dueDay,new Date(Date.UTC(year,mon+1,0)).getUTCDate())); days = Math.round((due-current)/86400000); }
+    if (days !== 0 && days !== 1) return;
+    const targetMonth = due.toISOString().slice(0,7);
+    const stage = days === 1 ? "PRE" : "DUE";
+    const key = [targetMonth,plate,stage].join("|");
+    if (!/^60(?:1\d{8,9})$/.test(phone) || !Number.isFinite(amount) || amount <= 0) {
       log_(logSheet, month, plate, phone, "SKIP", "Telefon atau jumlah ansuran tidak sah");
       return;
     }
-    if (sentKeys.has(plate)) return;
+    if (sentKeys.has(key) || sentKeys.has([targetMonth,plate,"WhatsApp berjaya diterima API; baki ansuran RM"+amount.toFixed(2)].join("|"))) return;
+    // Legacy SENT rows have no stage; conservatively suppress the month.
+    if (readRows_(logSheet).some(r => r[0] === targetMonth && String(r[1]).trim().toUpperCase() === plate && r[3] === "SENT" && !/^(PRE|DUE)\|/.test(String(r[5])))) return;
 
     const paid = payments.filter(p =>
       String(p[1] || "").trim().toUpperCase() === plate &&
-      monthOf_(p[0]) === month
-    ).reduce((s,p) => s + Number(p[2] || 0), 0);
+      monthOf_(p[0]) === targetMonth
+    ).reduce((s,p) => s + (Number.isFinite(Number(p[2])) && Number(p[2]) > 0 ? Number(p[2]) : 0), 0);
 
     if (paid >= amount) {
       log_(logSheet, month, plate, phone, "PAID", "Bayaran bulan ini telah mencukupi");
       return;
     }
 
-    const dueDate = Utilities.formatDate(now, CFG.TIMEZONE, "dd/MM/yyyy");
+    const dueDate = due.toISOString().slice(0,10).split("-").reverse().join("/");
+    const balance = Math.max(0, Math.round((amount-paid)*100)/100);
     if (dryRun) {
-      log_(logSheet, month, plate, phone, "DRY_RUN", "Calon sahaja; tiada WhatsApp dihantar. RM" + amount.toFixed(2));
+      log_(logSheet, targetMonth, plate, phone, "DRY_RUN", stage + "| Calon sahaja; baki RM" + balance.toFixed(2));
       return;
     }
-    const result = sendTemplate_(phone, plate, amount, dueDate);
+    const result = sendTemplate_(phone, plate, balance, dueDate);
     if (result.ok) {
-      log_(logSheet, month, plate, phone, "SENT", "WhatsApp berjaya diterima API; baki ansuran RM" + Math.max(0, amount-paid).toFixed(2));
-      sentKeys.add(plate);
+      log_(logSheet, targetMonth, plate, phone, "SENT", stage + "| API accepted; baki RM" + balance.toFixed(2));
+      sentKeys.add(key);
     } else {
       log_(logSheet, month, plate, phone, "ERROR", result.error);
     }
